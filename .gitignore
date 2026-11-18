@@ -5,3 +5,9 @@ src-tauri/target
 .env
 .DS_Store
 *.log
+
+.remember/
+/output/
+/live_clipper/
+.chrome-profile/
+*.mp4

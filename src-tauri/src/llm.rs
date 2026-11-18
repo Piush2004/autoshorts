@@ -473,7 +473,124 @@ struct OllamaResponse {
     message: OllamaMessage,
 }
 
+/// Local models have small context windows, so long recordings are analysed in
+/// ~10 minute windows and the best candidates from every window are merged.
 pub async fn detect_candidates_with_local_llm(
+    transcript: &NormalizedTranscript,
+    model_name: &str,
+) -> Result<Vec<CandidateDraft>> {
+    // Window length (seconds) per model call; smaller windows surface more distinct moments.
+    let window_sec: f64 = std::env::var("AUTOSHORTS_LLM_WINDOW_SEC")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|v: &f64| *v >= 60.0)
+        .unwrap_or(600.0);
+    if transcript.duration <= window_sec * 1.5 {
+        let found = detect_candidates_with_local_llm_window(transcript, model_name).await?;
+        return Ok(finalize_candidates(found, &transcript.segments, transcript.duration));
+    }
+
+    // AUTOSHORTS_LLM_PASSES=2 runs a second pass shifted by half a window so moments that
+    // straddle a window boundary are not missed (overlaps are merged afterwards).
+    let passes: usize = std::env::var("AUTOSHORTS_LLM_PASSES")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|v: &usize| (1..=4).contains(v))
+        .unwrap_or(1);
+
+    let mut all: Vec<CandidateDraft> = Vec::new();
+    let mut last_err: Option<anyhow::Error> = None;
+    for pass in 0..passes {
+        let mut window_start = window_sec * pass as f64 / passes as f64;
+        while window_start < transcript.duration {
+            let window_end = window_start + window_sec;
+            let segs: Vec<TranscriptSegment> = transcript
+                .segments
+                .iter()
+                .filter(|s| s.start >= window_start && s.start < window_end)
+                .cloned()
+                .collect();
+            if segs.len() >= 3 {
+                let sub = NormalizedTranscript {
+                    language: transcript.language.clone(),
+                    duration: window_end.min(transcript.duration),
+                    speakers: transcript.speakers.clone(),
+                    words: Vec::new(),
+                    segments: segs,
+                };
+                match detect_candidates_with_local_llm_window(&sub, model_name).await {
+                    Ok(mut found) => all.append(&mut found),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            window_start = window_end;
+        }
+    }
+
+    if all.is_empty() {
+        return Err(last_err.unwrap_or_else(|| anyhow!("Local model returned no candidates")));
+    }
+    Ok(finalize_candidates(all, &transcript.segments, transcript.duration))
+}
+
+/// Small local models often ignore the 30-90 second rule. Widen short picks around
+/// their centre, snap to sentence (segment) boundaries, drop overlaps and keep the best.
+fn finalize_candidates(
+    mut drafts: Vec<CandidateDraft>,
+    segments: &[TranscriptSegment],
+    total: f64,
+) -> Vec<CandidateDraft> {
+    const MIN_LEN: f64 = 30.0;
+    const MAX_LEN: f64 = 90.0;
+    const TARGET_LEN: f64 = 40.0;
+
+    for d in drafts.iter_mut() {
+        let mut start = d.start.max(0.0);
+        let mut end = d.end.max(start);
+        let len = end - start;
+        if len < MIN_LEN {
+            let centre = (start + end) / 2.0;
+            start = (centre - TARGET_LEN / 2.0).max(0.0);
+            end = start + TARGET_LEN;
+        } else if len > MAX_LEN {
+            end = start + MAX_LEN;
+        }
+        if total > 0.0 && end > total {
+            end = total;
+            start = (end - TARGET_LEN).max(0.0);
+        }
+        // Snap start back to a segment start and end forward to a segment end.
+        if let Some(s) = segments.iter().rev().find(|s| s.start <= start) {
+            start = s.start;
+        }
+        if let Some(s) = segments.iter().find(|s| s.end >= end) {
+            end = s.end;
+        }
+        if end - start > MAX_LEN {
+            end = start + MAX_LEN;
+        }
+        d.start = start;
+        d.end = end;
+    }
+
+    drafts.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    let mut kept: Vec<CandidateDraft> = Vec::new();
+    for d in drafts {
+        let overlaps = kept.iter().any(|k| d.start < k.end && d.end > k.start);
+        if !overlaps && d.end - d.start >= 20.0 {
+            kept.push(d);
+        }
+    }
+    let max_candidates: usize = std::env::var("AUTOSHORTS_MAX_CANDIDATES")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|v: &usize| *v >= 1)
+        .unwrap_or(15);
+    kept.truncate(max_candidates);
+    kept
+}
+
+async fn detect_candidates_with_local_llm_window(
     transcript: &NormalizedTranscript,
     model_name: &str,
 ) -> Result<Vec<CandidateDraft>> {
@@ -507,7 +624,8 @@ Ensure the 'start' and 'end' values correspond to actual timestamps in the trans
             ],
             "stream": false,
             "options": {
-                "temperature": 0.2
+                "temperature": 0.2,
+                "num_ctx": 8192
             },
             "format": {
                 "type": "object",

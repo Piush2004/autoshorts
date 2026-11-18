@@ -147,6 +147,21 @@ The output installers will be built under `src-tauri/target/release/bundle/`.
 
 <a id="support"></a>
 
+## 🔴 Live Clipper (fork addition)
+
+The **Live Clipper** tab watches a live stream, finds the best moments with a local LLM, renders captioned 1080x1920 Shorts, and can post them to YouTube Studio.
+
+**Needs (all local, no API keys):** `ffmpeg`, `yt-dlp`, [Ollama](https://ollama.com) with `qwen2.5:7b`, and Python with `pip install faster-whisper playwright` (NVIDIA GPU recommended). Set `LLM_PROVIDER=local` in `.env` (see `.env.example`).
+
+- Paste a stream URL, pick scan interval and clip length, press **Start**.
+- **Auto-post** is off by default. To use it, press **Connect YouTube** once and sign in to a helper Chrome profile (stored locally in the app data folder; no password or token is saved in this repo).
+- Daily post cap (default 100) and a 5 minute gap are configurable.
+- Only clip streams you own or have permission to reuse. Re-posting other people's content can cause copyright strikes.
+
+The standalone scripts live in `src-tauri/scripts/live_clipper/` (see its README).
+
+---
+
 ## ❤️ Support AutoShorts
 
 If AutoShorts helps you create content faster, consider supporting its development.

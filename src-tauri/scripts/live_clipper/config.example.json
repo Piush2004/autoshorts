@@ -1,0 +1,33 @@
+{
+  "stream_url": "https://www.youtube.com/watch?v=LIVE_VIDEO_ID",
+  "stream_quality": "bv*[height<=1080]+ba/b",
+
+  "segment_sec": 20,
+  "buffer_minutes": 30,
+  "analyze_every_sec": 300,
+  "window_sec": 600,
+  "window_overlap_sec": 90,
+
+  "clip_min_sec": 25,
+  "clip_max_sec": 55,
+  "min_score": 0.6,
+  "max_clips_per_cycle": 2,
+
+  "whisper_model": "medium",
+  "whisper_task": "transcribe",
+  "whisper_language": "",
+  "ollama_model": "qwen2.5:7b",
+  "ollama_url": "http://localhost:11434",
+
+  "post": false,
+  "visibility": "public",
+  "max_posts_per_day": 5,
+  "min_gap_minutes": 20,
+  "chrome_debug_port": 9333,
+  "base_hashtags": ["#shorts", "#viral"],
+  "credit_line": "Clip from a live stream: {stream_url}",
+
+  "out_dir": "output",
+  "caption_font": "Arial",
+  "caption_size": 78
+}

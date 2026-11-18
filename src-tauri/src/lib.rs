@@ -1,4 +1,5 @@
 mod db;
+mod live;
 mod llm;
 mod media;
 mod models;
@@ -154,6 +155,34 @@ async fn pull_ollama_model(
 #[tauri::command]
 async fn install_ollama(app: tauri::AppHandle) -> Result<(), String> {
     let _ = app.emit("ollama-install-status", "Checking if Ollama is already installed...");
+
+    if cfg!(windows) {
+        // Already running?
+        if reqwest::Client::new().get("http://localhost:11434").send().await.is_ok() {
+            let _ = app.emit("ollama-install-status", "Ollama started successfully!");
+            return Ok(());
+        }
+        let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let exe = std::path::Path::new(&local).join("Programs").join("Ollama").join("ollama.exe");
+        let spawn = if exe.exists() {
+            std::process::Command::new(&exe).arg("serve").spawn()
+        } else {
+            std::process::Command::new("ollama").arg("serve").spawn()
+        };
+        if spawn.is_err() {
+            return Err("Ollama not found. Install it from https://ollama.com/download/windows".to_string());
+        }
+        let _ = app.emit("ollama-install-status", "Ollama is installed. Launching...");
+        for _ in 0..30 {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            if reqwest::Client::new().get("http://localhost:11434").send().await.is_ok() {
+                let _ = app.emit("ollama-install-status", "Ollama started successfully!");
+                return Ok(());
+            }
+        }
+        return Err("Ollama did not start. Please open Ollama manually.".to_string());
+    }
+
     let launch = std::process::Command::new("open")
         .args(["-a", "Ollama"])
         .output();
@@ -550,15 +579,13 @@ async fn render_flat_clip_for_candidate(
         let mut srt_path = None;
         let mut drawtext_filters = None;
 
-        let probe = media::probe_media(&project.source_path).ok();
-        let cropped_width = if let Some(p) = &probe {
-            let iw = p.width.unwrap_or(1920) as f64;
-            let ih = p.height.unwrap_or(1080) as f64;
-            let w = (iw.min(ih * 9.0 / 16.0) / 2.0).floor() * 2.0;
-            w as i64
-        } else {
-            1080
-        };
+        // Output is always 1080x1920, so captions are sized for a 1080-wide canvas.
+        let cropped_width: i64 = 1080;
+        // Face-cam overlay (if the stream has one) goes on top of the vertical frame.
+        let facecam = media::detect_facecam(
+            &project.source_path,
+            &data_dir.join("projects").join(&project.id).join("facecam.json"),
+        );
 
         if let Ok(Some(transcript_record)) = db.latest_transcript(&project.id) {
             if let Ok(normalized) = serde_json::from_str::<NormalizedTranscript>(&transcript_record.raw_json) {
@@ -587,6 +614,7 @@ async fn render_flat_clip_for_candidate(
             candidate.end_sec,
             &output_path,
             drawtext_filters.as_deref(),
+            facecam.as_ref(),
         ) {
             Ok(path) => {
                 let path_string = path.to_string_lossy().to_string();
@@ -611,6 +639,7 @@ async fn render_flat_clip_for_candidate(
                     candidate.end_sec,
                     &output_path,
                     None,
+                    facecam.as_ref(),
                 ) {
                     Ok(path) => {
                         let path_string = path.to_string_lossy().to_string();
@@ -673,6 +702,7 @@ pub fn run() {
             std::fs::create_dir_all(data_dir.join("models")).context("creating models directory")?;
             let db = Database::open(&data_dir.join("autoshorts.sqlite"))?;
             app.manage(AppState { db, data_dir });
+            app.manage(live::LiveState::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -692,7 +722,11 @@ pub fn run() {
             delete_project,
             rename_project,
             check_youtube_copyright,
-            download_youtube_video
+            download_youtube_video,
+            live::live_start,
+            live::live_stop,
+            live::live_login,
+            live::live_status
         ])
         .run(tauri::generate_context!())
         .expect("error while running AutoShorts");
@@ -744,7 +778,7 @@ async fn download_youtube_video(url: String) -> Result<String, String> {
 
         let output = std::process::Command::new("yt-dlp")
             .args(&[
-                "--format", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+                "--format", "bestvideo[height<=1080][fps<=60][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=1080][fps<=60][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best[height<=1080]/best",
                 "--merge-output-format", "mp4",
                 "-o", &output_template_str,
                 "--print", "after_move:filepath",
@@ -966,7 +1000,10 @@ fn build_drawtext_filters(
     for path in &font_paths {
         if std::path::Path::new(path).exists() {
             let normalized_path = path.replace('\\', "/");
-            let escaped_path = normalized_path.replace('\'', "'\\''");
+            // ffmpeg filter syntax: the drive-letter colon (C:/...) must be escaped.
+            let escaped_path = normalized_path
+                .replace('\'', "'\\''")
+                .replace(':', "\\:");
             font_option = format!("fontfile='{}':", escaped_path);
             break;
         }
@@ -1010,28 +1047,28 @@ fn build_drawtext_filters(
                 // Classic yellow text with a bold outline (CapCut style)
                 let borderw = ((fontsize as f64) * 0.1).clamp(2.0, 8.0).round() as i64;
                 format!(
-                    "drawtext={}text='{}':x=(w-text_w)/2:y=h*0.65:fontsize={}:fontcolor=yellow:borderw={}:bordercolor=black:enable='between(t,{:.3},{:.3})'",
+                    "drawtext={}text='{}':x=(w-text_w)/2:y=h*0.70:fontsize={}:fontcolor=yellow:borderw={}:bordercolor=black:enable='gte(t,{:.3})*lt(t,{:.3})'",
                     font_option, clean_text, fontsize, borderw, start_rel, end_rel
                 )
             }
             "minimal-shadow" => {
                 // Sleek white text with a soft drop shadow (Minimalist)
                 format!(
-                    "drawtext={}text='{}':x=(w-text_w)/2:y=h*0.7:fontsize={}:fontcolor=white:shadowcolor=black@0.5:shadowx=2:shadowy=2:enable='between(t,{:.3},{:.3})'",
+                    "drawtext={}text='{}':x=(w-text_w)/2:y=h*0.7:fontsize={}:fontcolor=white:shadowcolor=black@0.5:shadowx=2:shadowy=2:enable='gte(t,{:.3})*lt(t,{:.3})'",
                     font_option, clean_text, fontsize, start_rel, end_rel
                 )
             }
             "vibrant-cyan" => {
                 // Modern Avenir Next look with clean cyan color and thin shadow
                 format!(
-                    "drawtext={}text='{}':x=(w-text_w)/2:y=h*0.7:fontsize={}:fontcolor=0x00FFFF:shadowcolor=black@0.6:shadowx=2:shadowy=2:enable='between(t,{:.3},{:.3})'",
+                    "drawtext={}text='{}':x=(w-text_w)/2:y=h*0.7:fontsize={}:fontcolor=0x00FFFF:shadowcolor=black@0.6:shadowx=2:shadowy=2:enable='gte(t,{:.3})*lt(t,{:.3})'",
                     font_option, clean_text, fontsize, start_rel, end_rel
                 )
             }
             "vibrant-yellow-box" => {
                 // Vibrant black text inside a solid yellow background box (Motivational/TikTok style)
                 format!(
-                    "drawtext={}text='{}':x=(w-text_w)/2:y=h*0.72:fontsize={}:fontcolor=black:box=1:boxcolor=0xffff00e0:boxborderw={}:enable='between(t,{:.3},{:.3})'",
+                    "drawtext={}text='{}':x=(w-text_w)/2:y=h*0.72:fontsize={}:fontcolor=black:box=1:boxcolor=0xffff00e0:boxborderw={}:enable='gte(t,{:.3})*lt(t,{:.3})'",
                     font_option, clean_text, fontsize, padding, start_rel, end_rel
                 )
             }
@@ -1039,7 +1076,7 @@ fn build_drawtext_filters(
                 // High-energy neon green text with outline & drop shadow (Hormozi style)
                 let borderw = ((fontsize as f64) * 0.08).clamp(1.5, 6.0).round() as i64;
                 format!(
-                    "drawtext={}text='{}':x=(w-text_w)/2:y=h*0.7:fontsize={}:fontcolor=0x39FF14:borderw={}:bordercolor=black:shadowcolor=black@0.6:shadowx=2:shadowy=2:enable='between(t,{:.3},{:.3})'",
+                    "drawtext={}text='{}':x=(w-text_w)/2:y=h*0.7:fontsize={}:fontcolor=0x39FF14:borderw={}:bordercolor=black:shadowcolor=black@0.6:shadowx=2:shadowy=2:enable='gte(t,{:.3})*lt(t,{:.3})'",
                     font_option, clean_text, fontsize, borderw, start_rel, end_rel
                 )
             }
@@ -1047,14 +1084,14 @@ fn build_drawtext_filters(
                 // Dramatic red text with outline & drop shadow (Gaming/Drama style)
                 let borderw = ((fontsize as f64) * 0.08).clamp(1.5, 6.0).round() as i64;
                 format!(
-                    "drawtext={}text='{}':x=(w-text_w)/2:y=h*0.7:fontsize={}:fontcolor=0xFF3B30:borderw={}:bordercolor=black:shadowcolor=black@0.6:shadowx=2:shadowy=2:enable='between(t,{:.3},{:.3})'",
+                    "drawtext={}text='{}':x=(w-text_w)/2:y=h*0.7:fontsize={}:fontcolor=0xFF3B30:borderw={}:bordercolor=black:shadowcolor=black@0.6:shadowx=2:shadowy=2:enable='gte(t,{:.3})*lt(t,{:.3})'",
                     font_option, clean_text, fontsize, borderw, start_rel, end_rel
                 )
             }
             _ => {
                 // modern-box (Default): white text with clean box background
                 format!(
-                    "drawtext={}text='{}':x=(w-text_w)/2:y=h*0.72:fontsize={}:fontcolor=white:box=1:boxcolor=0x000000b0:boxborderw={}:enable='between(t,{:.3},{:.3})'",
+                    "drawtext={}text='{}':x=(w-text_w)/2:y=h*0.72:fontsize={}:fontcolor=white:box=1:boxcolor=0x000000b0:boxborderw={}:enable='gte(t,{:.3})*lt(t,{:.3})'",
                     font_option, clean_text, fontsize, padding, start_rel, end_rel
                 )
             }

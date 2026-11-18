@@ -222,6 +222,31 @@ fn normalize_whisper_raw_json(raw: serde_json::Value) -> Result<NormalizedTransc
             text,
         });
 
+        let has_words = seg
+            .get("words")
+            .and_then(|v| v.as_array())
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+        if !has_words {
+            // No word timestamps: spread the segment's words evenly across its duration.
+            let toks: Vec<&str> = seg
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .split_whitespace()
+                .collect();
+            if !toks.is_empty() && end > start {
+                let step = (end - start) / toks.len() as f64;
+                for (i, t) in toks.iter().enumerate() {
+                    words.push(TranscriptWord {
+                        text: t.to_string(),
+                        start: start + step * i as f64,
+                        end: start + step * (i as f64 + 1.0),
+                        speaker: Some("S1".to_string()),
+                    });
+                }
+            }
+        }
         if let Some(words_arr) = seg.get("words").and_then(|v| v.as_array()) {
             for w in words_arr {
                 let word_text = w.get("word").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
@@ -247,9 +272,60 @@ fn normalize_whisper_raw_json(raw: serde_json::Value) -> Result<NormalizedTransc
     })
 }
 
+fn find_faster_whisper_python() -> Option<String> {
+    let candidates: &[&str] = if cfg!(windows) {
+        &["python", "py", "python3"]
+    } else {
+        &["python3", "python"]
+    };
+    for &cmd in candidates {
+        if let Ok(out) = std::process::Command::new(cmd)
+            .args(["-c", "import faster_whisper"])
+            .output()
+        {
+            if out.status.success() {
+                return Some(cmd.to_string());
+            }
+        }
+    }
+    None
+}
+
 pub async fn transcribe_local(audio_path: &str, model_path: &str) -> Result<NormalizedTranscript> {
     let audio_path = audio_path.to_string();
     let model_path = model_path.to_string();
+
+    // Preferred engine: faster-whisper on the GPU (much faster than openai-whisper).
+    if let Some(python_bin) = find_faster_whisper_python() {
+        let work_dir = std::path::Path::new(&model_path).to_path_buf();
+        std::fs::create_dir_all(&work_dir).ok();
+        let script_path = work_dir.join("transcribe_fw.py");
+        std::fs::write(&script_path, include_str!("../scripts/transcribe_fw.py"))
+            .context("writing transcribe_fw.py")?;
+        let output_json_path = work_dir.join(format!("temp_transcript_{}.json", uuid::Uuid::new_v4()));
+        let out_str = output_json_path.to_string_lossy().to_string();
+        let script_str = script_path.to_string_lossy().to_string();
+
+        return tokio::task::spawn_blocking(move || {
+            let output = std::process::Command::new(&python_bin)
+                .arg(&script_str)
+                .arg(&audio_path)
+                .arg(&out_str)
+                .output()
+                .context("executing transcribe_fw.py")?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+                return Err(anyhow!("faster-whisper transcription failed:\n{}", stderr));
+            }
+            let bytes = std::fs::read(&out_str).context("reading transcript JSON")?;
+            let _ = std::fs::remove_file(&out_str);
+            let transcript: NormalizedTranscript =
+                serde_json::from_slice(&bytes).context("parsing transcript JSON")?;
+            Ok(transcript)
+        })
+        .await
+        .context("spawn_blocking failed")?;
+    }
 
     if whisper_cli_exists() {
         let audio_path_buf = std::path::Path::new(&audio_path);
@@ -263,14 +339,28 @@ pub async fn transcribe_local(audio_path: &str, model_path: &str) -> Result<Norm
         let audio_stem_clone = audio_stem.to_string();
 
         tokio::task::spawn_blocking(move || {
-            let output = std::process::Command::new("whisper")
-                .arg(&audio_path)
-                .args(["--model", "base"])
+            // Defaults tuned for GPU use and long recordings. Override with env vars:
+            //   AUTOSHORTS_WHISPER_MODEL (default large-v3), AUTOSHORTS_WHISPER_TASK
+            //   (translate|transcribe, default translate -> English text),
+            //   AUTOSHORTS_WHISPER_LANGUAGE (default: auto-detect).
+            // Word-level timestamps are skipped (very slow on long audio); word timing
+            // is interpolated from segment timing in normalize_whisper_raw_json.
+            let model = std::env::var("AUTOSHORTS_WHISPER_MODEL").unwrap_or_else(|_| "large-v3".to_string());
+            let task = std::env::var("AUTOSHORTS_WHISPER_TASK").unwrap_or_else(|_| "translate".to_string());
+            let mut cmd = std::process::Command::new("whisper");
+            cmd.arg(&audio_path)
+                .args(["--model", &model])
+                .args(["--task", &task])
                 .args(["--output_format", "json"])
                 .args(["--output_dir", &audio_dir_str])
-                .args(["--word_timestamps", "True"])
-                .output()
-                .context("executing whisper CLI")?;
+                .args(["--condition_on_previous_text", "False"])
+                .args(["--verbose", "False"]);
+            if let Ok(lang) = std::env::var("AUTOSHORTS_WHISPER_LANGUAGE") {
+                if !lang.trim().is_empty() {
+                    cmd.args(["--language", lang.trim()]);
+                }
+            }
+            let output = cmd.output().context("executing whisper CLI")?;
 
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr).to_string();

@@ -24,6 +24,9 @@ import {
   Cloud,
   Youtube,
   AlertTriangle,
+  Radio,
+  Square,
+  LogIn,
 } from "lucide-react";
 import "./styles.css";
 
@@ -126,6 +129,7 @@ function App() {
   const [showStyleModal, setShowStyleModal] = useState(false);
   const [selectedStyle, setSelectedStyle] = useState("modern-box");
   const [mediaPathToImport, setMediaPathToImport] = useState<string | null>(null);
+  const [liveOpen, setLiveOpen] = useState(false);
 
   const [youtubeModalOpen, setYoutubeModalOpen] = useState(false);
   const [youtubeUrl, setYoutubeUrl] = useState("");
@@ -141,7 +145,7 @@ function App() {
     return (localStorage.getItem("autoshorts_llm_engine") as "claude" | "deepseek" | "local" | "gemini" | "openai" | "openrouter" | "groq") || "local";
   });
   const [localLlmModel, setLocalLlmModel] = useState(() => {
-    return localStorage.getItem("autoshorts_local_llm_model") || "llama3.2";
+    return localStorage.getItem("autoshorts_local_llm_model") || "qwen2.5:7b";
   });
   const [deepgramKey, setDeepgramKey] = useState(() => {
     return localStorage.getItem("autoshorts_deepgram_key") || "";
@@ -546,6 +550,7 @@ function App() {
   }
 
   async function selectProject(projectId: string) {
+    setLiveOpen(false);
     await run("idle", async () => {
       const nextDetail = await invoke<ProjectDetail>("get_project_detail", { projectId });
       setDetail(nextDetail);
@@ -680,7 +685,7 @@ function App() {
         <aside className="sidebar">
           <div
             className="brand-row"
-            onClick={() => setDetail(null)}
+            onClick={() => { setDetail(null); setLiveOpen(false); }}
             style={{ cursor: "pointer" }}
             title="Go to Home Dashboard"
           >
@@ -707,11 +712,19 @@ function App() {
             <Youtube size={18} />
             Import from YouTube
           </button>
+          <button
+            className={`secondary-action live-nav ${liveOpen ? "active" : ""}`}
+            onClick={() => setLiveOpen(true)}
+            title="Watch a live stream and auto-clip it to YouTube Shorts"
+          >
+            <Radio size={18} />
+            Live Clipper
+          </button>
 
           <section className="project-list" aria-label="Projects">
             <button
-              className={`project-row ${!detail ? "active" : ""}`}
-              onClick={() => setDetail(null)}
+              className={`project-row ${!detail && !liveOpen ? "active" : ""}`}
+              onClick={() => { setDetail(null); setLiveOpen(false); }}
             >
               <Clapperboard size={15} />
               <span>All Projects</span>
@@ -733,7 +746,9 @@ function App() {
         </aside>
 
         <section className="workspace">
-          {detail ? (
+          {liveOpen ? (
+            <LiveClipperPanel localModel={localLlmModel} />
+          ) : detail ? (
             <>
               <header className="topbar">
                 <div className="project-info">
@@ -1347,6 +1362,216 @@ function App() {
   );
 }
 
+type LiveClip = { path: string; name: string; title: string };
+type LiveStatus = { running: boolean; logs: string[]; clips: LiveClip[]; workDir: string };
+
+type Widen<T> = T extends string ? string : T extends number ? number : boolean;
+
+function useStoredState<T extends string | number | boolean>(key: string, initial: T) {
+  const [value, setValue] = useState<Widen<T>>(() => {
+    const raw = localStorage.getItem(key);
+    if (raw === null) return initial as unknown as Widen<T>;
+    if (typeof initial === "number") return Number(raw) as Widen<T>;
+    if (typeof initial === "boolean") return (raw === "true") as Widen<T>;
+    return raw as Widen<T>;
+  });
+  useEffect(() => {
+    localStorage.setItem(key, String(value));
+  }, [key, value]);
+  return [value, setValue] as const;
+}
+
+function LiveClipperPanel({ localModel }: { localModel: string }) {
+  const [streamUrl, setStreamUrl] = useStoredState("autoshorts_live_url", "");
+  const [everyMin, setEveryMin] = useStoredState("autoshorts_live_every", 5);
+  const [minSec, setMinSec] = useStoredState("autoshorts_live_min", 25);
+  const [maxSec, setMaxSec] = useStoredState("autoshorts_live_max", 55);
+  const [post, setPost] = useStoredState("autoshorts_live_post", false);
+  const [visibility, setVisibility] = useStoredState("autoshorts_live_visibility", "public");
+  const [maxPosts, setMaxPosts] = useStoredState("autoshorts_live_maxposts_v2", 100);
+  const [whisper, setWhisper] = useStoredState("autoshorts_live_whisper", "medium");
+  const [status, setStatus] = useState<LiveStatus | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const logRef = React.useRef<HTMLPreElement>(null);
+
+  useEffect(() => {
+    let alive = true;
+    const tick = async () => {
+      try {
+        const s = await invoke<LiveStatus>("live_status");
+        if (alive) setStatus(s);
+      } catch (e) {
+        if (alive) setError(String(e));
+      }
+    };
+    void tick();
+    const id = window.setInterval(tick, 2000);
+    return () => {
+      alive = false;
+      window.clearInterval(id);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
+  }, [status?.logs.length]);
+
+  const running = status?.running ?? false;
+
+  async function start() {
+    setError(null);
+    try {
+      await invoke("live_start", {
+        config: {
+          streamUrl: streamUrl.trim(),
+          analyzeEverySec: Math.round(everyMin * 60),
+          clipMinSec: minSec,
+          clipMaxSec: maxSec,
+          post,
+          visibility,
+          maxPostsPerDay: maxPosts,
+          ollamaModel: localModel,
+          whisperModel: whisper,
+        },
+      });
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  async function stop() {
+    try {
+      await invoke("live_stop");
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  async function connectYoutube() {
+    try {
+      await invoke("live_login");
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  function togglePost(next: boolean) {
+    if (next) {
+      const ok = window.confirm(
+        "Auto-post uploads every clip to your YouTube channel without asking.\n\nOnly use this on streams you own or have permission to reuse. Crediting the creator does not give you the rights, and copyright strikes can end a channel.\n\nTurn auto-post on?"
+      );
+      if (!ok) return;
+    }
+    setPost(next);
+  }
+
+  return (
+    <div className="live-panel">
+      <header className="home-header">
+        <div>
+          <h2>Live Clipper</h2>
+          <p>Watches a live stream, finds the best moments as they happen, and turns each one into a captioned Short.</p>
+        </div>
+        <StatusPill label={running ? "Running" : "Stopped"} active={running} />
+      </header>
+
+      <section className="live-card">
+        <label className="live-field wide">
+          <span>Live stream URL</span>
+          <input
+            value={streamUrl}
+            disabled={running}
+            placeholder="https://www.youtube.com/watch?v=...  or  https://www.youtube.com/@channel/live"
+            onChange={(e) => setStreamUrl(e.target.value)}
+          />
+        </label>
+        <div className="live-grid">
+          <label className="live-field">
+            <span>Look for clips every (min)</span>
+            <input type="number" min={1} max={60} value={everyMin} disabled={running} onChange={(e) => setEveryMin(Number(e.target.value) || 5)} />
+          </label>
+          <label className="live-field">
+            <span>Shortest clip (sec)</span>
+            <input type="number" min={10} max={60} value={minSec} disabled={running} onChange={(e) => setMinSec(Number(e.target.value) || 25)} />
+          </label>
+          <label className="live-field">
+            <span>Longest clip (sec)</span>
+            <input type="number" min={15} max={90} value={maxSec} disabled={running} onChange={(e) => setMaxSec(Number(e.target.value) || 55)} />
+          </label>
+          <label className="live-field">
+            <span>Speech model</span>
+            <select value={whisper} disabled={running} onChange={(e) => setWhisper(e.target.value)}>
+              <option value="small">small (fast)</option>
+              <option value="medium">medium</option>
+              <option value="large-v3">large-v3 (best)</option>
+            </select>
+          </label>
+        </div>
+
+        <div className="live-post-row">
+          <label className="live-check">
+            <input type="checkbox" checked={post} disabled={running} onChange={(e) => togglePost(e.target.checked)} />
+            <span>Auto-post each clip to YouTube</span>
+          </label>
+          {post && (
+            <>
+              <label className="live-field inline">
+                <span>Visibility</span>
+                <select value={visibility} disabled={running} onChange={(e) => setVisibility(e.target.value)}>
+                  <option value="public">Public</option>
+                  <option value="unlisted">Unlisted</option>
+                  <option value="private">Private</option>
+                </select>
+              </label>
+              <label className="live-field inline">
+                <span>Max per day</span>
+                <input type="number" min={1} max={100} value={maxPosts} disabled={running} onChange={(e) => setMaxPosts(Math.min(100, Number(e.target.value) || 100))} />
+              </label>
+              <button className="secondary-action compact" onClick={() => void connectYoutube()} title="Opens a Chrome window. Sign in to the channel you post on (once).">
+                <LogIn size={16} /> Connect YouTube
+              </button>
+            </>
+          )}
+        </div>
+
+        <div className="live-actions">
+          {running ? (
+            <button className="primary-action compact" onClick={() => void stop()}>
+              <Square size={16} /> Stop
+            </button>
+          ) : (
+            <button className="primary-action compact" onClick={() => void start()} disabled={!streamUrl.trim()}>
+              <Radio size={16} /> Start watching
+            </button>
+          )}
+          <span className="live-hint">Uses {localModel} on Ollama. {post ? `Posts at most ${maxPosts}/day, 5 min apart.` : "Clips are only saved, nothing is posted."}</span>
+        </div>
+        {error && <div className="live-error"><AlertTriangle size={14} /> {error}</div>}
+      </section>
+
+      <div className="live-columns">
+        <section className="live-card">
+          <h3>Activity</h3>
+          <pre ref={logRef} className="live-log">{status?.logs.length ? status.logs.join("\n") : "Nothing yet. Press Start watching."}</pre>
+        </section>
+        <section className="live-card">
+          <h3>Clips ({status?.clips.length ?? 0})</h3>
+          {status?.workDir && <p className="live-hint">Saved in {status.workDir}</p>}
+          <ul className="live-clips">
+            {(status?.clips ?? []).map((c) => (
+              <li key={c.path}>
+                <strong>{c.title || c.name}</strong>
+                <span>{c.name}</span>
+              </li>
+            ))}
+            {!status?.clips.length && <li className="live-hint">No clips yet. The first scan runs after the first interval.</li>}
+          </ul>
+        </section>
+      </div>
+    </div>
+  );
+}
+
 function StatusPill({ label, active }: { label: string; active?: boolean }) {
   return (
     <div className={`status-pill ${active ? "active" : ""}`}>
@@ -1418,7 +1643,7 @@ function Onboarding({
   refreshEnv,
 }: OnboardingProps) {
   const [setupMode, setSetupMode] = useState<"choose" | "local" | "cloud" | "downloading">("choose");
-  const [selectedModel, setSelectedModel] = useState<string>("llama3.2");
+  const [selectedModel, setSelectedModel] = useState<string>("qwen2.5:7b");
 
   const [dgKey, setDgKey] = useState(initialDeepgramKey);
   const [antKey, setAntKey] = useState(initialAnthropicKey);

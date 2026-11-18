@@ -1,0 +1,6 @@
+buffer/
+output/
+state.json
+config.json
+.chrome-profile/
+__pycache__/
