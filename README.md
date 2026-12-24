@@ -4,6 +4,8 @@ Trade on Bags.fm: https://bags.fm/EPF7HuCUh4KgBFykokstPTR1ESrFPWDm66BDZzCwBAGS
 
 # AutoShorts
 
+**Repository context:** This repository is based on upstream [JayWebtech/AutoShorts](https://github.com/JayWebtech/autoshorts). Original authorship and credits are retained; this copy includes local-first adaptations.
+
 AutoShorts is a local-first desktop application for turning long-form video or audio recordings into high-impact, vertical short-form clip candidates (9:16 portrait) with AI-powered viral moment ranking.
 
 This repository implements the desktop app foundation using **Tauri 2 + React + TSX + Rust + SQLite**.
